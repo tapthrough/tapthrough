@@ -200,8 +200,12 @@ With test data, the link signs the reviewer in as a fresh test user and opens th
 the records it needs, including pages with `[param]` segments.
 
 **Only do this if your preview deployments use a database where creating test users is safe.** On Vercel,
-give the Preview environment its own database variables. If previews share the production database,
-stay with `test-data: "off"`.
+give the Preview environment its own database variables, pointing at staging. If previews share the
+production database, stay with `test-data: "off"`.
+
+Tell the Action which environment previews use with `environment: preview` (any name works). With
+`environment: production` the Action refuses `test-data: on`, so a workflow copied to a repo whose
+previews run on production can't create test users there.
 
 ### The seed hook
 
@@ -324,6 +328,7 @@ a real host yet.
 | `platform` | `auto` | `web`, `expo`, or `auto` to read it from `package.json` |
 | `app-id` | | Required. The app ID from step 2 |
 | `test-data` | `on` | `off` when Tapthrough must not sign anyone in or create data |
+| `environment` | | The environment previews run against, e.g. `preview`. `production` refuses `test-data: on` |
 | `preview-environment` | any starting with `Preview` | The GitHub deployment environment to wait for |
 | `preview-timeout` | `600` | Seconds to wait for the preview deployment |
 | `preview-url` | | Skips waiting; for hosts that don't record GitHub deployments |
@@ -337,6 +342,7 @@ a real host yet.
 | No Tapthrough comment | The workflow didn't run or failed. Open its log; the Action says what it was waiting for. |
 | `No preview deployment was ready after 600s` | Vercel didn't deploy this commit, or the environment name doesn't match `preview-environment`. |
 | `This commit has preview deployments in 2 environments` | Set `preview-environment`. |
+| `` `environment` is production, where test users must not be created `` | Point previews at staging, or set `test-data: "off"`. |
 | `GitHub refused to list deployments` | Add `deployments: read` to the job's permissions. |
 | `This repo is registered as "…"` | The repo already has an app ID. Use that one in the workflow and the layout. |
 | The comment appears but the preview has no Review button | `<Tapthrough>` isn't in the root layout, its `appId` differs from the workflow's `app-id`, or the page is a production deployment. |

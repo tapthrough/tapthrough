@@ -208,11 +208,12 @@ jobs:
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: >
-          eas update --branch "pr-${{ github.event.pull_request.number }}"
+          eas update --branch "pr-${{ github.event.pull_request.number }}" --environment preview
           --message "$PR_TITLE" --non-interactive --json > eas-update.json
       - uses: tapthrough/tapthrough@main
         with:
           update-json: eas-update.json
+          environment: preview
           api-url: https://tapthrough-cloud.vercel.app
 ```
 
@@ -221,6 +222,66 @@ Use `pull_request`, **never `pull_request_target`**. That trigger would run a fo
 
 Open a PR. In about two minutes the Tapthrough comment appears with a link and QR code that open the PR's
 code.
+
+### Choose the environment PRs run against
+
+Most apps have a staging and a production backend. PR previews should use staging: that's where
+reviewers' test users and data belong. Two things decide which backend a PR talks to:
+
+- **The update.** `eas update --environment <name>` loads that EAS environment's variables before it
+  bundles. They set everything in JavaScript: `EXPO_PUBLIC_*` values such as your API URL, and the app
+  config, including the `seedHookUrl` the SDK calls. Expo SDK 55 and later require the flag.
+- **The development build.** Native config that differs by environment, such as a Firebase file or an
+  API key in `Info.plist`, comes from the build profile's `environment` in `eas.json`.
+
+To run every PR against staging:
+
+1. **Put your staging values in an EAS environment.** EAS has `development`, `preview` and `production`;
+   `preview` is the usual home for staging. For example:
+
+   ```sh
+   eas env:create --environment preview --name EXPO_PUBLIC_API_URL --value https://api.staging.acme.com --visibility plaintext
+   eas env:create --environment preview --name TAPTHROUGH_SEED_HOOK_URL --value https://api.staging.acme.com/tapthrough-seed --visibility plaintext
+   ```
+
+   Then read them in `app.config.ts`, so the seed hook follows the environment instead of being written
+   into the file:
+
+   ```ts
+   ['@tapthrough/expo', {
+     enabled: process.env.APP_VARIANT !== 'production',
+     apiUrl: 'https://tapthrough-cloud.vercel.app',
+     seedHookUrl: process.env.TAPTHROUGH_SEED_HOOK_URL,
+   }],
+   ```
+
+2. **Build the development builds with the same environment.** In `eas.json`, set
+   `"environment": "preview"` on every profile reviewers install, e.g. `development` and
+   `development-device`. Make new builds after changing it.
+
+3. **Publish and report with it.** Pass `--environment preview` to `eas update` and `environment: preview`
+   to the Action, as in the workflow above. To have the Action check the update really points at staging,
+   add the host your staging seed hook runs on:
+
+   ```yaml
+         - uses: tapthrough/tapthrough@main
+           with:
+             update-json: eas-update.json
+             environment: preview
+             seed-hook-host: api.staging.acme.com
+   ```
+
+What the Action checks before it posts any link:
+
+| Check | When it fails |
+| --- | --- |
+| The update's seed hook is on `seed-hook-host` | The workflow left out `--environment`, or the environment's `TAPTHROUGH_SEED_HOOK_URL` points somewhere else. The run fails and reviewers get no links. |
+| No test data in production | `environment: production` (or `prod`) and the update has a seed hook. A PR on production may only open screens: leave `seedHookUrl` out of production's config, and reviewers sign in with their own accounts. |
+| Build profiles match | A profile in `native-build-profile` sets a different `environment` in `eas.json`. This is a warning, not a failure. |
+
+The Action reads the seed hook from the update EAS published, not from your files, so it sees exactly
+what reviewers' phones will call. With `seed-hook-host` set, a PR can only seed on that host, whatever
+`--environment` the workflow used.
 
 ### PRs that change native code
 

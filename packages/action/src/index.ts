@@ -15,7 +15,16 @@ import {
   type Manifest,
   type RunReport,
 } from '@tapthrough/protocol'
-import { parseEasUpdateJson } from './eas.js'
+import { type PlatformUpdate, parseEasUpdateJson } from './eas.js'
+import {
+  checkExpoEnvironment,
+  isProduction,
+  manifestFromMultipart,
+  parseEnvironment,
+  parseSeedHookHost,
+  profileMismatches,
+  seedHookUrlFromManifest,
+} from './environment.js'
 import { type ExpoInfo, expoInfoFromConfig } from './expo-config.js'
 import { ensureNativeBuild, parseProfiles } from './native.js'
 import { findPreviewUrl, previewHost, probePreview, probeWarning, type WebInfo } from './web.js'
@@ -152,6 +161,35 @@ function pullRequestEvent(): PullRequestEvent {
   return { pr: number, head: head.sha, base: base.sha, repo: requiredEnv('GITHUB_REPOSITORY') }
 }
 
+/**
+ * The seed hook URL in a published update's config: undefined when it has none,
+ * null when the manifest couldn't be read.
+ */
+async function publishedSeedHookUrl(update: PlatformUpdate): Promise<string | undefined | null> {
+  if (!update.manifestPermalink) return null
+  try {
+    const response = await fetch(update.manifestPermalink, {
+      headers: { Accept: 'multipart/mixed', 'expo-protocol-version': '1' },
+    })
+    if (!response.ok) return null
+    const manifest = manifestFromMultipart(
+      await response.text(),
+      response.headers.get('content-type') ?? '',
+    )
+    return seedHookUrlFromManifest(manifest)
+  } catch {
+    return null
+  }
+}
+
+function readEasJson(workingDir: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path.join(workingDir, 'eas.json'), 'utf8'))
+  } catch {
+    return null
+  }
+}
+
 /** Posts one run and returns its preview links. */
 async function reportRun(
   apiUrl: string,
@@ -204,7 +242,7 @@ function resolvePlatform(workingDir: string): 'expo' | 'web' {
 }
 
 /** A web app: wait for the host's preview deployment of this commit, then report it. */
-async function mainWeb(workingDir: string, apiUrl: string) {
+async function mainWeb(workingDir: string, apiUrl: string, environment: string | undefined) {
   const appId = input('app-id')
   if (!appId) {
     throw new Error(
@@ -252,6 +290,11 @@ async function mainWeb(workingDir: string, apiUrl: string) {
   const host = previewHost(url)
   const testData = input('test-data') || 'on'
   if (testData !== 'on' && testData !== 'off') throw new Error('`test-data` must be `on` or `off`.')
+  if (isProduction(environment) && testData === 'on') {
+    throw new Error(
+      `\`environment\` is ${environment}, where test users must not be created. Point PR previews at your staging environment, or set \`test-data: off\` so links only open pages.`,
+    )
+  }
   const probe = await probePreview(url, fetch, testData)
   const warning = probeWarning(probe)
   if (warning) console.log(`::warning::${warning}`)
@@ -268,6 +311,7 @@ async function mainWeb(workingDir: string, apiUrl: string) {
     manifest,
     diff,
     web: { appId, url, ...probe },
+    ...(environment ? { environment } : {}),
   })
   // The deployment's host stays out of the log: in public repos, logs are public.
   console.log('Reported web.')
@@ -277,7 +321,9 @@ async function mainWeb(workingDir: string, apiUrl: string) {
 async function main() {
   const workingDir = path.resolve(input('working-directory') || '.')
   const apiUrl = (input('api-url') || 'https://tapthrough-cloud.vercel.app').replace(/\/$/, '')
-  if (resolvePlatform(workingDir) === 'web') return mainWeb(workingDir, apiUrl)
+  const environment = parseEnvironment(input('environment'))
+  if (resolvePlatform(workingDir) === 'web') return mainWeb(workingDir, apiUrl, environment)
+  const seedHookHost = parseSeedHookHost(input('seed-hook-host'))
 
   const updateJson = input('update-json')
   if (!updateJson) throw new Error('Set `update-json` to the file `eas update --json` wrote.')
@@ -296,6 +342,31 @@ async function main() {
   )
 
   const profiles = parseProfiles(input('native-build-profile') || 'development')
+
+  // Before anything is reported: a PR published against the wrong environment gets no links.
+  if (environment || seedHookHost) {
+    const published = await Promise.all(
+      updates.map(async (update) => ({
+        platform: update.platform,
+        seedHookUrl: await publishedSeedHookUrl(update),
+      })),
+    )
+    const { errors, warnings } = checkExpoEnvironment({
+      environment,
+      seedHookHost,
+      updates: published,
+    })
+    for (const warning of [
+      ...warnings,
+      ...profileMismatches(readEasJson(workingDir), profiles, environment),
+    ]) {
+      console.log(`::warning::${warning}`)
+    }
+    if (errors.length > 0) throw new Error(errors.join(' '))
+    console.log(
+      `Environment: ${environment ?? 'not set'}${seedHookHost ? `; seed hook on ${seedHookHost}` : ''}.`,
+    )
+  }
   const eas = (args: string[]) =>
     execFileSync('eas', args, {
       cwd: workingDir,
@@ -333,6 +404,7 @@ async function main() {
       diff,
       expo,
       nativeBuild,
+      ...(environment ? { environment } : {}),
     })
     for (const link of reported) links.set(link.key, link.url)
     // Update group IDs stay out of the log: in public repos, logs are public.
