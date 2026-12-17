@@ -46,6 +46,16 @@ inputs:
   working-directory:
     description: The app's directory
     default: .
+  environment:
+    description: >-
+      The environment this PR runs against, e.g. `preview`. On Expo, pass the same name to
+      `eas update --environment`. `production` (or `prod`) never gets test data: the Action
+      fails if a PR there would seed test users.
+  seed-hook-host:
+    description: >-
+      Expo only. The host the published update's seed hook must be on, e.g.
+      `api.staging.acme.com`. The Action reads the seed hook from the update it was given
+      and fails if it's anywhere else, for example because `--environment` was left off.
   native-build-profile:
     description: >-
       EAS build profile for PRs that change native code. When no build exists for a PR's

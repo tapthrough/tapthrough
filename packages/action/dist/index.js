@@ -19842,7 +19842,12 @@ var RunReport = external_exports.object({
   /** e.g. `#98` or `owner/repo#98`; absent when the PR links no ticket. */
   ticketRef: external_exports.string().optional(),
   /** Absent from older Actions. */
-  nativeBuild: NativeBuild.optional()
+  nativeBuild: NativeBuild.optional(),
+  /**
+   * The environment the PR runs against, e.g. `preview`: on Expo, what `eas update
+   * --environment` used. Absent when the workflow doesn't say, and from older Actions.
+   */
+  environment: external_exports.string().regex(/^[\w.-]{1,64}$/).optional()
 });
 
 // ../cli/dist/imports.js
@@ -20116,15 +20121,123 @@ function parseEasUpdateJson(text) {
   }
   const byPlatform = /* @__PURE__ */ new Map();
   for (const entry of json2) {
-    const { platform, group, runtimeVersion } = entry ?? {};
+    const { platform, group, runtimeVersion, manifestPermalink } = entry ?? {};
     if (platform !== "ios" && platform !== "android") continue;
     if (typeof group !== "string" || typeof runtimeVersion !== "string") {
       throw new Error(`The ${platform} update is missing its group or runtimeVersion.`);
     }
-    byPlatform.set(platform, { platform, updateGroupId: group, runtimeVersion });
+    byPlatform.set(platform, {
+      platform,
+      updateGroupId: group,
+      runtimeVersion,
+      ...typeof manifestPermalink === "string" ? { manifestPermalink } : {}
+    });
   }
   if (byPlatform.size === 0) throw new Error("The update JSON has no iOS or Android updates.");
   return ["ios", "android"].flatMap((p) => byPlatform.get(p) ?? []);
+}
+
+// src/environment.ts
+function isProduction(environment) {
+  return /^prod(uction)?$/i.test(environment?.trim() ?? "");
+}
+function parseEnvironment(value) {
+  const name = value.trim();
+  if (!name) return void 0;
+  if (!/^[\w.-]{1,64}$/.test(name)) {
+    throw new Error(
+      "`environment` must be an environment name such as `preview`: letters, digits, `.`, `_` or `-`."
+    );
+  }
+  return name;
+}
+function parseSeedHookHost(value) {
+  const raw = value.trim();
+  if (!raw) return void 0;
+  try {
+    return new URL(raw.includes("://") ? raw : `https://${raw}`).host.toLowerCase();
+  } catch {
+    throw new Error("`seed-hook-host` must be a host such as `api.staging.acme.com`.");
+  }
+}
+function manifestFromMultipart(body, contentType) {
+  const boundary = /boundary="?([^";]+)"?/i.exec(contentType)?.[1];
+  if (!boundary) throw new Error("The update manifest is not a multipart response.");
+  for (const part of body.split(`--${boundary}`)) {
+    const split = part.indexOf("\r\n\r\n") >= 0 ? "\r\n\r\n" : "\n\n";
+    const end = part.indexOf(split);
+    if (end < 0) continue;
+    const headers = part.slice(0, end);
+    if (!/name="manifest"/i.test(headers)) continue;
+    return JSON.parse(part.slice(end + split.length).trim());
+  }
+  throw new Error("The update manifest response has no manifest part.");
+}
+function seedHookUrlFromManifest(manifest) {
+  const m = manifest;
+  const url2 = m?.extra?.expoClient?.extra?.tapthrough?.seedHookUrl;
+  return typeof url2 === "string" && url2 ? url2 : void 0;
+}
+function hostOf(url2) {
+  try {
+    return new URL(url2).host.toLowerCase();
+  } catch {
+    return url2;
+  }
+}
+function checkExpoEnvironment(input3) {
+  const errors = [];
+  const warnings = [];
+  const production = isProduction(input3.environment);
+  for (const { platform, seedHookUrl } of input3.updates) {
+    if (seedHookUrl === null) {
+      if (production || input3.seedHookHost) {
+        errors.push(
+          `${platform}: couldn't read the published update's config, so its seed hook can't be checked.`
+        );
+      }
+      continue;
+    }
+    if (production && seedHookUrl) {
+      errors.push(
+        `${platform}: this PR was published with the ${input3.environment} environment, and its seed hook (${hostOf(seedHookUrl)}) would create test users there. Publish PRs with \`eas update --environment preview\` (or your staging environment), or leave \`seedHookUrl\` out of production's config so links only open screens.`
+      );
+      continue;
+    }
+    if (!input3.seedHookHost) continue;
+    if (!seedHookUrl) {
+      warnings.push(
+        `${platform}: the published update has no seed hook, so links open screens without test data. Expected one on ${input3.seedHookHost}.`
+      );
+    } else if (hostOf(seedHookUrl) !== input3.seedHookHost) {
+      errors.push(
+        `${platform}: the published update's seed hook is on ${hostOf(seedHookUrl)}, not ${input3.seedHookHost}. Was \`eas update\` run with \`--environment ${input3.environment ?? "preview"}\`?`
+      );
+    }
+  }
+  return { errors, warnings };
+}
+function profileEnvironment(easJson, profile) {
+  const profiles = easJson?.build ?? {};
+  const seen = /* @__PURE__ */ new Set();
+  let name = profile;
+  while (name && !seen.has(name)) {
+    seen.add(name);
+    const entry = profiles[name];
+    if (!entry) return void 0;
+    if (typeof entry.environment === "string") return entry.environment;
+    name = typeof entry.extends === "string" ? entry.extends : void 0;
+  }
+  return void 0;
+}
+function profileMismatches(easJson, profiles, environment) {
+  if (!environment) return [];
+  return profiles.flatMap((profile) => {
+    const set2 = profileEnvironment(easJson, profile);
+    return set2 && set2 !== environment ? [
+      `The \`${profile}\` build profile builds with the ${set2} environment, but this PR's update uses ${environment}. Native config that differs by environment comes from the build; set \`"environment": "${environment}"\` on the profile in eas.json.`
+    ] : [];
+  });
 }
 
 // src/expo-config.ts
@@ -20478,6 +20591,29 @@ function pullRequestEvent() {
   const { number: number4, head, base } = event.pull_request;
   return { pr: number4, head: head.sha, base: base.sha, repo: requiredEnv("GITHUB_REPOSITORY") };
 }
+async function publishedSeedHookUrl(update) {
+  if (!update.manifestPermalink) return null;
+  try {
+    const response = await fetch(update.manifestPermalink, {
+      headers: { Accept: "multipart/mixed", "expo-protocol-version": "1" }
+    });
+    if (!response.ok) return null;
+    const manifest = manifestFromMultipart(
+      await response.text(),
+      response.headers.get("content-type") ?? ""
+    );
+    return seedHookUrlFromManifest(manifest);
+  } catch {
+    return null;
+  }
+}
+function readEasJson(workingDir) {
+  try {
+    return JSON.parse(readFileSync(path2.join(workingDir, "eas.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
 async function reportRun(apiUrl, token, report) {
   const response = await fetch(`${apiUrl}/api/v1/runs`, {
     method: "POST",
@@ -20522,7 +20658,7 @@ function resolvePlatform(workingDir) {
   }
   return detectFramework(packageJson) === "next-app" ? "web" : "expo";
 }
-async function mainWeb(workingDir, apiUrl) {
+async function mainWeb(workingDir, apiUrl, environment) {
   const appId = input2("app-id");
   if (!appId) {
     throw new Error(
@@ -20569,6 +20705,11 @@ async function mainWeb(workingDir, apiUrl) {
   const host = previewHost(url2);
   const testData = input2("test-data") || "on";
   if (testData !== "on" && testData !== "off") throw new Error("`test-data` must be `on` or `off`.");
+  if (isProduction(environment) && testData === "on") {
+    throw new Error(
+      `\`environment\` is ${environment}, where test users must not be created. Point PR previews at your staging environment, or set \`test-data: off\` so links only open pages.`
+    );
+  }
   const probe = await probePreview(url2, fetch, testData);
   const warning = probeWarning(probe);
   if (warning) console.log(`::warning::${warning}`);
@@ -20583,7 +20724,8 @@ async function mainWeb(workingDir, apiUrl) {
     updateGroupId: host,
     manifest,
     diff,
-    web: { appId, url: url2, ...probe }
+    web: { appId, url: url2, ...probe },
+    ...environment ? { environment } : {}
   });
   console.log("Reported web.");
   publishLinks(new Map(links.map((link) => [link.key, link.url])));
@@ -20591,7 +20733,9 @@ async function mainWeb(workingDir, apiUrl) {
 async function main() {
   const workingDir = path2.resolve(input2("working-directory") || ".");
   const apiUrl = (input2("api-url") || "https://tapthrough-cloud.vercel.app").replace(/\/$/, "");
-  if (resolvePlatform(workingDir) === "web") return mainWeb(workingDir, apiUrl);
+  const environment = parseEnvironment(input2("environment"));
+  if (resolvePlatform(workingDir) === "web") return mainWeb(workingDir, apiUrl, environment);
+  const seedHookHost = parseSeedHookHost(input2("seed-hook-host"));
   const updateJson = input2("update-json");
   if (!updateJson) throw new Error("Set `update-json` to the file `eas update --json` wrote.");
   const updates = parseEasUpdateJson(readFileSync(path2.resolve(workingDir, updateJson), "utf8"));
@@ -20606,6 +20750,29 @@ async function main() {
     `Found ${manifest.routes.length} routes; ${manifest.affected.length} changed directly.`
   );
   const profiles = parseProfiles(input2("native-build-profile") || "development");
+  if (environment || seedHookHost) {
+    const published = await Promise.all(
+      updates.map(async (update) => ({
+        platform: update.platform,
+        seedHookUrl: await publishedSeedHookUrl(update)
+      }))
+    );
+    const { errors, warnings } = checkExpoEnvironment({
+      environment,
+      seedHookHost,
+      updates: published
+    });
+    for (const warning of [
+      ...warnings,
+      ...profileMismatches(readEasJson(workingDir), profiles, environment)
+    ]) {
+      console.log(`::warning::${warning}`);
+    }
+    if (errors.length > 0) throw new Error(errors.join(" "));
+    console.log(
+      `Environment: ${environment ?? "not set"}${seedHookHost ? `; seed hook on ${seedHookHost}` : ""}.`
+    );
+  }
   const eas = (args) => execFileSync("eas", args, {
     cwd: workingDir,
     encoding: "utf8",
@@ -20640,7 +20807,8 @@ async function main() {
       manifest,
       diff,
       expo,
-      nativeBuild
+      nativeBuild,
+      ...environment ? { environment } : {}
     });
     for (const link of reported) links.set(link.key, link.url);
     console.log(`Reported ${update.platform}.`);

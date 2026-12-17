@@ -96,5 +96,13 @@ export const RunReport = z.object({
   ticketRef: z.string().optional(),
   /** Absent from older Actions. */
   nativeBuild: NativeBuild.optional(),
+  /**
+   * The environment the PR runs against, e.g. `preview`: on Expo, what `eas update
+   * --environment` used. Absent when the workflow doesn't say, and from older Actions.
+   */
+  environment: z
+    .string()
+    .regex(/^[\w.-]{1,64}$/)
+    .optional(),
 })
 export type RunReport = z.infer<typeof RunReport>

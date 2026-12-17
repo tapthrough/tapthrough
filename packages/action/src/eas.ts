@@ -4,6 +4,8 @@ export interface PlatformUpdate {
   platform: NativePlatform
   updateGroupId: string
   runtimeVersion: string
+  /** Where the published manifest (and the app config it carries) can be read. */
+  manifestPermalink?: string
 }
 
 /**
@@ -26,12 +28,20 @@ export function parseEasUpdateJson(text: string): PlatformUpdate[] {
 
   const byPlatform = new Map<NativePlatform, PlatformUpdate>()
   for (const entry of json) {
-    const { platform, group, runtimeVersion } = (entry ?? {}) as Record<string, unknown>
+    const { platform, group, runtimeVersion, manifestPermalink } = (entry ?? {}) as Record<
+      string,
+      unknown
+    >
     if (platform !== 'ios' && platform !== 'android') continue
     if (typeof group !== 'string' || typeof runtimeVersion !== 'string') {
       throw new Error(`The ${platform} update is missing its group or runtimeVersion.`)
     }
-    byPlatform.set(platform, { platform, updateGroupId: group, runtimeVersion })
+    byPlatform.set(platform, {
+      platform,
+      updateGroupId: group,
+      runtimeVersion,
+      ...(typeof manifestPermalink === 'string' ? { manifestPermalink } : {}),
+    })
   }
   if (byPlatform.size === 0) throw new Error('The update JSON has no iOS or Android updates.')
   return (['ios', 'android'] as const).flatMap((p) => byPlatform.get(p) ?? [])
